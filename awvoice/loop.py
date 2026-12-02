@@ -38,13 +38,22 @@ import os
 import ssl
 import struct
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import wave
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Iterable, List, Optional, Protocol, Sequence
+from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Sequence
+
+from .ear import (
+    EarVerdict,
+    HttpEarVerifier,
+    SelfMonitor,
+    derive_ear_base_url,
+    normalize_ear_qa_mode,
+)
 
 SAMPLE_RATE = 16000          # the rate every Whisper-family server expects
 SAMPLE_WIDTH = 2             # 16-bit signed little-endian
@@ -114,12 +123,17 @@ class VoiceTurn:
     barged_in: bool = False
     #: stt_ms / think_ms (to the first sentence) / tts_ms (summed) / sentences.
     timings: Dict[str, int] = field(default_factory=dict)
+    #: Optional Ear QA verdict dict when ``self_monitor`` is active on ``VoiceLoop``.
+    ear_verdict: Optional[Dict[str, Any]] = None
 
     def as_dict(self) -> dict:
-        return {"transcript": self.transcript, "reply": self.reply,
-                "audio_format": self.audio_format, "audio_bytes": len(self.audio),
-                "user": self.user, "barged_in": self.barged_in,
-                "timings": dict(self.timings)}
+        out = {"transcript": self.transcript, "reply": self.reply,
+               "audio_format": self.audio_format, "audio_bytes": len(self.audio),
+               "user": self.user, "barged_in": self.barged_in,
+               "timings": dict(self.timings)}
+        if self.ear_verdict is not None:
+            out["ear_verdict"] = dict(self.ear_verdict)
+        return out
 
 
 @dataclass
@@ -398,8 +412,10 @@ class VoiceLoop:
     def __init__(self, transcriber: Transcriber, thinker: Thinker, speaker: Speaker,
                  *, config: Optional[LoopConfig] = None, user: str = "",
                  history_turns: int = 8,
+                 self_monitor: Optional[SelfMonitor] = None,
                  on_turn: Optional[Callable[[VoiceTurn], None]] = None,
-                 on_error: Optional[Callable[[str, Exception], None]] = None) -> None:
+                 on_error: Optional[Callable[[str, Exception], None]] = None,
+                 on_ear_correction: Optional[Callable[[Dict[str, Any]], None]] = None) -> None:
         self.transcriber = transcriber
         self.thinker = thinker
         self.speaker = speaker
@@ -408,8 +424,12 @@ class VoiceLoop:
         self.user = user
         self.history_turns = max(0, history_turns)
         self.history: List[Dict[str, str]] = []
+        self._history_lock = threading.Lock()
+        self.self_monitor = self_monitor
         self.on_turn = on_turn
         self.on_error = on_error
+        self.on_ear_correction = on_ear_correction
+        self.ear_events: List[Dict[str, Any]] = []
 
     # -- audio in -----------------------------------------------------------
     def feed(self, pcm: bytes) -> List[VoiceTurn]:
@@ -447,15 +467,21 @@ class VoiceLoop:
 
     def answer(self, text: str) -> VoiceTurn:
         """A known question -> a spoken reply.  Bypasses STT (typed input, a test)."""
-        history = list(self.history)
+        with self._history_lock:
+            history = list(self.history)
         reply = (self.thinker.think(text, history=history) or "").strip()
         if not reply:
             raise RuntimeError("the agent answered nothing")
-        audio, fmt = self.speaker.speak(reply)
+        audio, fmt, ear_verdict, deferred = self._speak_monitored(
+            reply, defer_sync_correction=True
+        )
         turn = VoiceTurn(transcript=text, reply=reply, audio=audio or b"",
-                         audio_format=fmt or "", user=self.user)
+                         audio_format=fmt or "", user=self.user,
+                         ear_verdict=ear_verdict)
         self._remember("user", text)
         self._remember("assistant", reply)
+        if deferred is not None:
+            self._emit_ear_correction(deferred, reply)
         return turn
 
     def handle_utterance_stream(self, pcm: bytes, *, emit, cancel=None,
@@ -483,7 +509,8 @@ class VoiceLoop:
         with playback.  ``cancel`` (a ``threading.Event``) stops the turn between
         sentences.  History records every sentence the agent produced, joined.
         """
-        history = list(self.history)
+        with self._history_lock:
+            history = list(self.history)
         started = time.monotonic()
         stream = getattr(self.thinker, "think_stream", None)
         sentences: Iterable[str]
@@ -496,6 +523,8 @@ class VoiceLoop:
         timings: Dict[str, int] = {"tts_ms": 0}
         barged = False
         fmt_seen = ""
+        last_verdict: Optional[Dict[str, Any]] = None
+        deferred_corrections: List[tuple[EarVerdict, str]] = []
         try:
             for sentence in sentences:
                 sentence = (sentence or "").strip()
@@ -508,9 +537,15 @@ class VoiceLoop:
                     break
                 produced.append(sentence)
                 t0 = time.monotonic()
-                audio, fmt = self.speaker.speak(sentence)
+                audio, fmt, ear_verdict, deferred = self._speak_monitored(
+                    sentence, defer_sync_correction=True
+                )
                 timings["tts_ms"] += int((time.monotonic() - t0) * 1000)
                 fmt_seen = fmt or fmt_seen
+                if ear_verdict is not None:
+                    last_verdict = ear_verdict
+                if deferred is not None:
+                    deferred_corrections.append((deferred, sentence))
                 if cancel is not None and cancel.is_set():
                     barged = True
                     break
@@ -529,27 +564,75 @@ class VoiceLoop:
         if reply:
             self._remember("user", text)
             self._remember("assistant", reply)
+        for verdict, spoken_sentence in deferred_corrections:
+            self._emit_ear_correction(verdict, spoken_sentence)
         return VoiceTurn(transcript=text, reply=reply, audio=b"",
                          audio_format=fmt_seen, user=self.user, barged_in=barged,
-                         timings=timings)
+                         timings=timings, ear_verdict=last_verdict)
 
     def say(self, text: str) -> VoiceTurn:
         """Speak a line with no question (a greeting, a status)."""
-        audio, fmt = self.speaker.speak(text)
+        audio, fmt, ear_verdict, _ = self._speak_monitored(
+            text, defer_sync_correction=False
+        )
         return VoiceTurn(transcript="", reply=text, audio=audio or b"",
-                         audio_format=fmt or "", user=self.user)
+                         audio_format=fmt or "", user=self.user,
+                         ear_verdict=ear_verdict)
 
     def reset(self) -> None:
         self.segmenter.reset()
-        self.history.clear()
+        with self._history_lock:
+            self.history.clear()
+            self.ear_events.clear()
+
+    def _speak_monitored(
+        self,
+        text: str,
+        *,
+        defer_sync_correction: bool,
+    ) -> tuple[bytes, str, Optional[Dict[str, Any]], Optional[EarVerdict]]:
+        if self.self_monitor is None:
+            audio, fmt = self.speaker.speak(text)
+            return audio or b"", fmt or "", None, None
+
+        if self.self_monitor.mode == "async_audit":
+            audio, fmt, verdict = self.self_monitor.speak_verified(
+                text,
+                speaker=self.speaker,
+                on_correction=lambda v, spoken=text: self._emit_ear_correction(v, spoken),
+            )
+            return audio, fmt, verdict.to_dict(), None
+
+        audio, fmt, verdict = self.self_monitor.speak_verified(
+            text, speaker=self.speaker
+        )
+        deferred: Optional[EarVerdict] = None
+        if verdict.measured and not verdict.passed:
+            if defer_sync_correction:
+                deferred = verdict
+            else:
+                self._emit_ear_correction(verdict, text)
+        return audio, fmt, verdict.to_dict(), deferred
+
+    def _emit_ear_correction(self, verdict: EarVerdict, spoken_text: str) -> None:
+        event = verdict.correction_payload(text=spoken_text)
+        with self._history_lock:
+            self.ear_events.append(event)
+        self._remember("system", event["message"])
+        if self.on_ear_correction is not None:
+            try:
+                self.on_ear_correction(event)
+            except Exception as exc:
+                self._error("on_ear_correction", exc)
 
     def _remember(self, role: str, content: str) -> None:
         if self.history_turns <= 0:
             return
-        self.history.append({"role": role, "content": content})
-        limit = self.history_turns * 2
-        if len(self.history) > limit:
-            del self.history[: len(self.history) - limit]
+        with self._history_lock:
+            self.history.append({"role": role, "content": content})
+            limit = self.history_turns * 2
+            if len(self.history) > limit:
+                del self.history[: len(self.history) - limit]
 
     def _error(self, where: str, exc: Exception) -> None:
         if self.on_error is None:
@@ -707,7 +790,7 @@ class OpenAICompatThinker:
         if self.system:
             messages.append({"role": "system", "content": self.system})
         for turn in history or ():
-            if turn.get("role") in ("user", "assistant") and turn.get("content"):
+            if turn.get("role") in ("system", "user", "assistant") and turn.get("content"):
                 messages.append({"role": turn["role"], "content": str(turn["content"])})
         messages.append({"role": "user", "content": text})
         payload: dict = {"model": self.model, "messages": messages}
@@ -808,4 +891,26 @@ def loop_from_env(*, thinker=None, user: str = "",
             api_key=env.get(prefix + "AGENT_KEY") or "",
             priority=env.get(prefix + "AGENT_PRIORITY") or "",
             ca_bundle=ca or None)
-    return VoiceLoop(transcriber, thinker, speaker, user=user)
+    ear_mode = normalize_ear_qa_mode(
+        env.get(prefix + "EAR_QA") or env.get("AWVOICE_EAR_QA"),
+        default="off",
+        strict=False,
+    )
+    self_monitor: Optional[SelfMonitor] = None
+    if ear_mode != "off":
+        ear_base = (
+            env.get(prefix + "EAR_URL")
+            or env.get("AWVOICE_EAR_URL")
+            or derive_ear_base_url(tts)
+        )
+        max_rerolls_raw = env.get(prefix + "EAR_MAX_REROLLS") or env.get("AWVOICE_EAR_MAX_REROLLS") or "2"
+        try:
+            max_rerolls = max(0, int(max_rerolls_raw))
+        except ValueError:
+            max_rerolls = 2
+        self_monitor = SelfMonitor(
+            HttpEarVerifier(ear_base, headers=headers, ca_bundle=ca or None),
+            mode=ear_mode,
+            max_rerolls=max_rerolls,
+        )
+    return VoiceLoop(transcriber, thinker, speaker, user=user, self_monitor=self_monitor)

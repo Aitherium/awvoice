@@ -49,7 +49,8 @@ def desk_url(environment: dict[str, str] | None = None) -> str:
 
 
 def speak_payload(text: str, voice: str | None = None,
-                  speed: float | None = None) -> dict[str, object]:
+                  speed: float | None = None,
+                  ear_qa: str | None = None) -> dict[str, object]:
     """The request body for POST /speak (pure; unit-tested). ``speed`` is a
     playback rate, 0.25-4.0; the desk applies its own default when omitted."""
     line = (text or "").strip()
@@ -62,12 +63,17 @@ def speak_payload(text: str, voice: str | None = None,
         if not 0.25 <= float(speed) <= 4.0:
             raise ValueError("speed must be between 0.25 and 4.0")
         body["speed"] = float(speed)
+    if ear_qa:
+        from .ear import normalize_ear_qa_mode
+        mode = normalize_ear_qa_mode(ear_qa)
+        if mode != "off":
+            body["ear_qa"] = mode
     return body
 
 
 def say(text: str, voice: str | None = None, *, speed: float | None = None,
-        base_url: str | None = None, timeout: float = 30.0,
-        opener=urllib.request.urlopen) -> dict:
+        ear_qa: str | None = None, base_url: str | None = None,
+        timeout: float = 30.0, opener=urllib.request.urlopen) -> dict:
     """Ask the desk avatar to say ``text``. Returns the bridge's verdict dict.
 
     Raises ``DeskUnavailableError`` when the bridge cannot be reached or refuses,
@@ -75,7 +81,7 @@ def say(text: str, voice: str | None = None, *, speed: float | None = None,
     of believing something was heard.
     """
     url = (base_url or desk_url()).rstrip("/") + "/speak"
-    data = json.dumps(speak_payload(text, voice, speed)).encode("utf-8")
+    data = json.dumps(speak_payload(text, voice, speed, ear_qa=ear_qa)).encode("utf-8")
     req = urllib.request.Request(url, data=data, method="POST",
                                  headers={"Content-Type": "application/json"})
     try:

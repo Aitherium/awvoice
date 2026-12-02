@@ -26,6 +26,14 @@ voice="local:aither")`` fetches it once (sha256-pinned) and speaks with no servi
 """
 
 from .client import ServiceConfigError, ServiceError, VoiceClient
+from .ear import (
+    CallableEarVerifier,
+    EarVerdict,
+    EarVerifier,
+    HttpEarVerifier,
+    SelfMonitor,
+    ear_verify,
+)
 from .genesis import GenesisAuthError, list_custom_voices, say_custom
 from .local import say_local
 from .loop import (
@@ -46,6 +54,12 @@ __all__ = [
     "list_custom_voices",
     "say_custom",
     "say_local",
+    "EarVerdict",
+    "EarVerifier",
+    "HttpEarVerifier",
+    "CallableEarVerifier",
+    "SelfMonitor",
+    "ear_verify",
     "VoiceLoop",
     "VoiceTurn",
     "LoopConfig",
